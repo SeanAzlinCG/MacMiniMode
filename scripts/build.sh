@@ -32,6 +32,24 @@ compile() {
     lipo -create "$BUILD/obj/$name-arm64" "$BUILD/obj/$name-x86_64" -output "$output"
 }
 
+# 本应用不联网。源码或编译出的二进制里出现网络接口就中止构建。
+# This app never uses the network. Stop the build if network APIs show up in the sources or binaries.
+NETWORK_SOURCE='URLSession|URLRequest|NSURLConnection|URL\(string|import Network|CFStream|CFSocket|getaddrinfo|socket\(|https?://'
+NETWORK_SYMBOLS='URLSession|NSURLConnection|NSURLDownload|_socket$|_connect$|_getaddrinfo$|_nw_|CFStreamCreatePairWithSocket|CFSocketCreate|WKWebView'
+check_no_network_source() {
+    if grep -rnE "$NETWORK_SOURCE" Sources | grep -v 'apple.com/DTDs'; then
+        echo "错误：源码里出现了网络代码 / error: network code found in Sources" >&2
+        exit 1
+    fi
+}
+check_no_network_binary() {
+    if nm -u "$1" | grep -E "$NETWORK_SYMBOLS"; then
+        echo "错误：$1 引用了网络接口 / error: $1 links network APIs" >&2
+        exit 1
+    fi
+}
+check_no_network_source
+
 echo "==> 编译 $VERSION（arm64 + x86_64）"
 rm -rf "$BUILD"
 mkdir -p "$BUILD/obj" "$APP/Contents/MacOS" "$APP/Contents/Resources" \
@@ -39,6 +57,8 @@ mkdir -p "$BUILD/obj" "$APP/Contents/MacOS" "$APP/Contents/Resources" \
 
 compile Sources/daemon "$DAEMON"
 compile Sources/menubar "$APP/Contents/MacOS/MacMiniMode"
+check_no_network_binary "$DAEMON"
+check_no_network_binary "$APP/Contents/MacOS/MacMiniMode"
 
 sed "s/@VERSION@/$VERSION/g" Resources/Info.plist > "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
