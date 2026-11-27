@@ -5,11 +5,40 @@ import AppKit
 import Security
 
 final class Updater {
-    static let repo = "Pama-Lee/MacMiniMode"
+    static let repo = "SeanAzlinCG/MacMiniMode"
     static let assetName = "MacMiniMode.pkg"
     static let autoCheckKey = "autoCheckUpdates"
     static let lastCheckKey = "lastUpdateCheck"
     static let promptedKey = "promptedUpdateVersion"
+
+    /// GitHub 把发布附件跳转到这些下载域名。只允许 github.com 上本 fork 的发布页，以及这两个下载域名。
+    /// GitHub redirects release assets to these hosts. Only this fork's release pages on github.com and these hosts are allowed.
+    static let assetHosts: Set<String> = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"]
+
+    /// 只读：HTTPS 的 GET/HEAD，不带请求体，且只发往本 fork。其余一律拒绝，包括跳转。
+    /// Read-only: HTTPS GET/HEAD with no body, to this fork only. Everything else is refused, redirects included.
+    static func isAllowed(_ request: URLRequest) -> Bool {
+        guard let url = request.url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              ["GET", "HEAD"].contains(request.httpMethod ?? "GET"),
+              request.httpBody == nil, request.httpBodyStream == nil else { return false }
+        if host == "github.com" {
+            return url.path.lowercased().hasPrefix("/\(repo.lowercased())/releases/")
+        }
+        return assetHosts.contains(host)
+    }
+
+    /// 不存 cookie、不缓存、不带凭据；每次跳转都重新检查目标地址。
+    /// No cookies, no cache, no credentials; every redirect target is checked again.
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: ForkOnlyDelegate(), delegateQueue: nil)
+    }()
 
     let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
     /// 已下载并通过校验、等待安装的版本。
@@ -56,7 +85,10 @@ final class Updater {
                                  timeoutInterval: 20)
         request.httpMethod = "HEAD"
         request.setValue("MacMiniMode/\(current)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { _, response, error in
+        guard Self.isAllowed(request) else {
+            return finish(manual, failure: L("更新地址不在允许范围内。", "The update address is not allowed."))
+        }
+        Self.session.dataTask(with: request) { _, response, error in
             DispatchQueue.main.async { self.handleRelease(response, error, manual: manual) }
         }.resume()
     }
@@ -80,8 +112,11 @@ final class Updater {
         guard let download = URL(string: "https://github.com/\(Self.repo)/releases/download/\(tag)/\(Self.assetName)") else {
             return finish(manual, failure: L("新版本 \(latest) 的下载地址无效。", "Version \(latest) has an invalid download address."))
         }
+        guard Self.isAllowed(URLRequest(url: download)) else {
+            return finish(manual, failure: L("新版本 \(latest) 的下载地址无效。", "Version \(latest) has an invalid download address."))
+        }
         NSLog("[update] downloading %@", latest)
-        URLSession.shared.downloadTask(with: download) { temp, response, error in
+        Self.session.downloadTask(with: download) { temp, response, error in
             var pkg: URL?
             if let temp, (response as? HTTPURLResponse)?.statusCode == 200 {
                 let dest = self.cacheDir.appendingPathComponent("MacMiniMode-\(latest).pkg")
@@ -198,5 +233,19 @@ final class Updater {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
         return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+}
+
+/// 跳转到本 fork 以外的地址时拒绝跟随，请求随即以跳转响应结束，上面按失败处理。
+/// Refuses any redirect that leaves this fork; the task then ends with the redirect response, which is treated as a failure.
+private final class ForkOnlyDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        guard Updater.isAllowed(request) else {
+            NSLog("[update] refused redirect to %@", request.url?.absoluteString ?? "?")
+            return nil
+        }
+        return request
     }
 }
